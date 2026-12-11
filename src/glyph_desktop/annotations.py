@@ -1,4 +1,4 @@
-"""In-memory, document-scoped annotations (text markup, rectangles, freehand ink, and sticky notes)
+"""In-memory, document-scoped annotations (text markup, rectangles, ellipses, freehand ink, and sticky notes)
 in PDF page coordinates, with a bounded undo/redo history over their mutations."""
 
 import math
@@ -53,6 +53,15 @@ class Rectangle:
 
 
 @dataclass(frozen=True)
+class Ellipse:
+    id: str
+    kind: str
+    page: int
+    generation: int
+    rect: tuple[float, float, float, float]
+
+
+@dataclass(frozen=True)
 class AnnotationSessionSnapshot:
     """Value-only recovery state for one open document."""
     path: Path
@@ -70,8 +79,16 @@ INK_HIT_TOLERANCE = 6.0
 RECTANGLE_COLOR = (200, 52, 66)
 RECTANGLE_WIDTH = 2.5
 RECTANGLE_HIT_TOLERANCE = 4.0
+ELLIPSE_COLOR = RECTANGLE_COLOR
+ELLIPSE_WIDTH = RECTANGLE_WIDTH
+ELLIPSE_HIT_TOLERANCE = RECTANGLE_HIT_TOLERANCE
 # Marker edge in viewport pixels: sizing only, never stored as annotation data.
 NOTE_MARKER_SIZE = 18.0
+
+
+def ellipse_stroke_width(width, height):
+    """Leave room for a positive path radius even on the shorter axis."""
+    return min(ELLIPSE_WIDTH, width / 2, height / 2)
 
 
 def stroke_length(points):
@@ -120,6 +137,70 @@ def _rectangle_outline(rect):
     left, top, right, bottom = rect
     return ((left, top), (right, top), (right, bottom),
             (left, bottom), (left, top))
+
+
+def _ellipse_outline_distance(rect, x, y):
+    """Return the exact Euclidean distance from (x, y) to the ellipse inscribed in rect."""
+    left, top, right, bottom = rect
+    a = (right - left) / 2.0
+    b = (bottom - top) / 2.0
+    if not (a > 0.0 and b > 0.0 and math.isfinite(x) and math.isfinite(y)):
+        return math.inf
+    px = abs(x - (left + right) / 2.0)
+    py = abs(y - (top + bottom) / 2.0)
+    if a >= b:
+        e0, e1, y0, y1 = a, b, px, py
+    else:
+        e0, e1, y0, y1 = b, a, py, px
+    scale = max(e0, y0, y1)
+    if not (scale > 0.0 and math.isfinite(scale)):
+        return math.inf
+    e0 /= scale
+    e1 /= scale
+    y0 /= scale
+    y1 /= scale
+    if e1 == 0.0:
+        return math.hypot(max(0.0, y0 - e0), y1) * scale
+    if y1 == 0.0:
+        d = (e0 - e1) * (e0 + e1)
+        if d > 0.0 and e0 * y0 < d:
+            x0 = (e0 * e0 * y0) / d
+            ratio = min(1.0, x0 / e0)
+            x1 = e1 * math.sqrt(max(0.0, 1.0 - ratio * ratio))
+            return math.hypot(x0 - y0, x1) * scale
+        return abs(y0 - e0) * scale
+    if y0 == 0.0:
+        return abs(y1 - e1) * scale
+    d = (e0 - e1) * (e0 + e1)
+    if d == 0.0:
+        return abs(math.hypot(y0, y1) - e0) * scale
+    a_y = e0 * y0
+    b_y = e1 * y1
+    if b_y == 0.0:
+        return math.hypot(max(0.0, y0 - e0), y1) * scale
+    lo = b_y
+    hi = math.hypot(a_y, b_y)
+    for _ in range(128):
+        mid = math.sqrt(lo) * math.sqrt(hi) if hi > 2.0 * lo else 0.5 * (lo + hi)
+        if mid <= lo or mid >= hi:
+            break
+        r0 = a_y / (mid + d)
+        r1 = b_y / mid
+        if r0 >= 1.0 or r0 * r0 + r1 * r1 > 1.0:
+            lo = mid
+        else:
+            hi = mid
+    lam = 0.5 * (lo + hi)
+    x0 = (e0 * a_y) / (lam + d)
+    x1 = (e1 * b_y) / lam
+    return math.hypot(x0 - y0, x1 - y1) * scale
+
+
+def near_ellipse_outline(rect, point, tolerance):
+    """True when point lies within tolerance of the ellipse outline inscribed in rect."""
+    if tolerance < 0 or not math.isfinite(tolerance):
+        return False
+    return _ellipse_outline_distance(rect, point.x(), point.y()) <= tolerance
 
 
 class Annotations(QObject):
@@ -174,19 +255,21 @@ class Annotations(QObject):
         generation = self.document.generation
 
         def rebind(item):
-            if (type(item) not in (Markup, Ink, Note, Rectangle) or item.generation != snapshot.generation
+            if (type(item) not in (Markup, Ink, Note, Rectangle, Ellipse)
+                    or item.generation != snapshot.generation
                     or type(item.page) is not int or not 0 <= item.page < self.document.count):
                 raise ValueError("Snapshot contains an incompatible annotation")
-            if type(item) is Rectangle:
+            if type(item) in (Rectangle, Ellipse):
+                expected_kind = "rectangle" if type(item) is Rectangle else "ellipse"
                 normalized = _normalize_rectangle(item.rect)
-                if (item.kind != "rectangle" or not isinstance(item.id, str) or not item.id
+                if (item.kind != expected_kind or not isinstance(item.id, str) or not item.id
                         or type(item.rect) is not tuple or normalized is None
                         or item.rect != normalized):
-                    raise ValueError("Snapshot contains an invalid rectangle")
+                    raise ValueError(f"Snapshot contains an invalid {expected_kind}")
                 width, height = self.document.page_sizes[item.page]
                 if (normalized[0] < 0 or normalized[1] < 0
                         or normalized[2] > width or normalized[3] > height):
-                    raise ValueError("Snapshot rectangle lies outside its page")
+                    raise ValueError(f"Snapshot {expected_kind} lies outside its page")
             return replace(item, generation=generation)
 
         def rebind_operation(operation):
@@ -288,8 +371,7 @@ class Annotations(QObject):
         self.changed.emit()
         return item
 
-    def add_rectangle(self, page, rect):
-        """Create one normalized, page-bounded Rectangle from PDF-page coordinates."""
+    def _add_bounded_shape(self, cls, kind, page, rect):
         if type(page) is not int or not 0 <= page < self.document.count:
             return None
         normalized = _normalize_rectangle(rect)
@@ -299,12 +381,20 @@ class Annotations(QObject):
         if (normalized[0] < 0 or normalized[1] < 0
                 or normalized[2] > width or normalized[3] > height):
             return None
-        item = Rectangle(uuid4().hex, "rectangle", page, self.document.generation, normalized)
+        item = cls(uuid4().hex, kind, page, self.document.generation, normalized)
         self._items.append(item)
         self.selected_id = None
         self.history.record(CREATE, item, len(self._items) - 1)
         self.changed.emit()
         return item
+
+    def add_rectangle(self, page, rect):
+        """Create one normalized, page-bounded Rectangle from PDF-page coordinates."""
+        return self._add_bounded_shape(Rectangle, "rectangle", page, rect)
+
+    def add_ellipse(self, page, rect):
+        """Create one normalized, page-bounded Ellipse from PDF-page coordinates."""
+        return self._add_bounded_shape(Ellipse, "ellipse", page, rect)
 
     def add_note(self, page, anchor, text):
         """Create one Note from plain PDF-page values; blank text creates nothing."""
@@ -341,13 +431,14 @@ class Annotations(QObject):
 
     def bounded_move_delta(self, item, dx, dy):
         """Return one same-page PDF translation that keeps an annotation in bounds."""
-        if (not isinstance(item, (Note, Ink, Rectangle)) or item.generation != self.document.generation
+        if (not isinstance(item, (Note, Ink, Rectangle, Ellipse))
+                or item.generation != self.document.generation
                 or not math.isfinite(dx) or not math.isfinite(dy)):
             return None
         if isinstance(item, Ink) and not item.points:
             return None
         geometry = (item.anchor if isinstance(item, Note) else item.rect
-                    if isinstance(item, Rectangle) else
+                    if isinstance(item, (Rectangle, Ellipse)) else
                     tuple(value for point in item.points for value in point))
         if not all(math.isfinite(value) for value in geometry):
             return None
@@ -360,9 +451,10 @@ class Annotations(QObject):
             x = min(max(item.anchor[0] + dx, 0.0), width)
             y = min(max(item.anchor[1] + dy, 0.0), height)
             return x - item.anchor[0], y - item.anchor[1]
-        if isinstance(item, Rectangle):
+        if isinstance(item, (Rectangle, Ellipse)):
             left, top, right, bottom = item.rect
-            if left < 0 or top < 0 or right > width or bottom > height:
+            if (left < 0 or top < 0 or right > width or bottom > height
+                    or left >= right or top >= bottom):
                 return None
             return (min(max(dx, -left), width - right),
                     min(max(dy, -top), height - bottom))
@@ -379,7 +471,7 @@ class Annotations(QObject):
 
     def move(self, item, dx, dy):
         """Commit one bounded rigid movement as an ordinary immutable UPDATE."""
-        if not isinstance(item, (Note, Ink, Rectangle)):
+        if not isinstance(item, (Note, Ink, Rectangle, Ellipse)):
             return None
         index = self._index_of(item.id)
         if index < 0 or self._items[index] != item:
@@ -392,7 +484,7 @@ class Annotations(QObject):
         if isinstance(previous, Note):
             updated = replace(previous, anchor=(previous.anchor[0] + dx,
                                                 previous.anchor[1] + dy))
-        elif isinstance(previous, Rectangle):
+        elif isinstance(previous, (Rectangle, Ellipse)):
             left, top, right, bottom = previous.rect
             updated = replace(previous, rect=(left + dx, top + dy,
                                               right + dx, bottom + dy))
@@ -409,7 +501,8 @@ class Annotations(QObject):
         return updated
 
     def at(self, page, point, note_radius=NOTE_MARKER_SIZE / 2,
-           rectangle_tolerance=RECTANGLE_HIT_TOLERANCE):
+           rectangle_tolerance=RECTANGLE_HIT_TOLERANCE,
+           ellipse_tolerance=ELLIPSE_HIT_TOLERANCE):
         for item in reversed(self._items):
             if item.generation != self.document.generation or item.page != page:
                 continue
@@ -423,6 +516,12 @@ class Annotations(QObject):
             elif item.kind == "rectangle":
                 if near_polyline(_rectangle_outline(item.rect), point,
                                  rectangle_tolerance + RECTANGLE_WIDTH / 2):
+                    return item
+            elif item.kind == "ellipse":
+                left, top, right, bottom = item.rect
+                stroke = ellipse_stroke_width(right - left, bottom - top)
+                if near_ellipse_outline(item.rect, point,
+                                        ellipse_tolerance + stroke / 2):
                     return item
             elif any(QPolygonF([QPointF(x, y) for x, y in region]).containsPoint(
                     point, Qt.FillRule.OddEvenFill) for region in item.regions):

@@ -160,14 +160,15 @@ its Qt document and renderer before publication.
 Glyph requests QtPdf's annotation render flag for both reader pages and
 thumbnails. QtPdf displays the native annotation types and appearance streams it
 supports, including saved highlights, underline, strikeout, ink, rectangles,
-and text notes. Glyph still draws newly created session annotations
+ellipses, and text notes. Glyph still draws newly created session annotations
 using its overlay system. On document open, the native annotations are not
 converted into Glyph records: they are view-only and are not available to
 Glyph's selection, movement, edit, delete, undo, or redo controls. This keeps
 native annotations from being drawn a second time as Glyph overlays and avoids
 claiming edit support for PDF annotation types Glyph cannot represent. Glyph
-saves rectangles as native `/Square` annotations. In-place Save verifies the
-rectangle structure Glyph writes and rejects inherited `/Square` annotations
+saves rectangles as native `/Square` annotations and ellipses as native
+`/Circle` annotations. In-place Save verifies the rectangle and ellipse
+structures Glyph writes and rejects inherited `/Square` or `/Circle` annotations
 whose structure it cannot verify. Save As writes only the current Glyph
 annotation snapshot while preserving the source PDF's native annotations.
 

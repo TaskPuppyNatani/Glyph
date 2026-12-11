@@ -8,7 +8,8 @@ from unittest.mock import Mock, PropertyMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEvent, QPointF, QSettings, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QPointF, QSettings, QSize, Qt
+from PySide6.QtPdf import QPdfDocumentRenderOptions
 from PySide6.QtGui import QPainter, QPdfWriter, QKeySequence
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QDialog, QMenu, QMessageBox
@@ -124,6 +125,116 @@ class SaveAsTests(unittest.TestCase):
         self.assertEqual(rectangle.kind, "rectangle")
         return rectangle
 
+    def draw_ellipse(self, top_left, bottom_right):
+        reader = self.window.reader
+        view = reader.page_view
+        menu = next(menu for menu in self.window.findChildren(QMenu)
+                    if menu.title() == "&Annotation")
+        action = reader.ellipse_action
+        self.assertIn(action, menu.actions())
+        self.assertTrue(action.isEnabled())
+        if not action.isChecked():
+            action.trigger()
+        start = view.pdf_to_viewport(0, QPointF(*top_left)).toPoint()
+        end = view.pdf_to_viewport(0, QPointF(*bottom_right)).toPoint()
+        count = len(reader.annotations.items)
+        button = Qt.MouseButton.LeftButton
+        QTest.mousePress(view.viewport(), button, pos=start)
+        QTest.mouseMove(view.viewport(), end)
+        QTest.mouseRelease(view.viewport(), button, pos=end)
+        self.assertEqual(len(reader.annotations.items), count + 1)
+        ellipse = reader.annotations.items[-1]
+        self.assertEqual(ellipse.kind, "ellipse")
+        return ellipse
+
+    def test_small_and_narrow_ellipses_render_after_ctrl_s(self):
+        self.open_source()
+        document = self.window.document
+        document.set_zoom("Manual", 5)
+        self.window.activateWindow()
+        self.app.processEvents()
+        generation = document.generation
+        shapes = [
+            self.draw_ellipse((30, 40), (32, 42)),
+            self.draw_ellipse((45, 40), (65, 41)),
+            self.draw_ellipse((80, 40), (81, 60)),
+            self.draw_ellipse((95, 40), (115, 60)),
+        ]
+        with patch("glyph_desktop.window.QMessageBox.warning") as warning:
+            QTest.keyClick(self.window, Qt.Key.Key_S, Qt.KeyboardModifier.ControlModifier)
+            warning.assert_not_called()
+        self.assertGreater(document.generation, generation)
+        self.assertEqual(self.window.reader.annotations.items, ())
+        page = PdfReader(self.source, strict=True).pages[0]
+        saved = [ref.get_object() for ref in page["/Annots"]]
+        self.assertEqual([item["/NM"] for item in saved], [shape.id for shape in shapes])
+        size = document.pdf.pagePointSize(0)
+        options = QPdfDocumentRenderOptions()
+        options.setRenderFlags(QPdfDocumentRenderOptions.RenderFlag.Annotations)
+        image = document.pdf.render(0, QSize(round(size.width()*5), round(size.height()*5)), options)
+        self.assertFalse(image.isNull())
+        for shape, item, width in zip(shapes, saved, (1, 0.5, 0.5, 2.5)):
+            with self.subTest(rect=shape.rect):
+                self.assertAlmostEqual(float(item["/BS"]["/W"]), width, delta=0.01)
+                content = item["/AP"]["/N"].get_data()
+                stroke = next(line.split()[0] for line in content.splitlines() if line.endswith(b" w"))
+                self.assertEqual(float(stroke), float(item["/BS"]["/W"]))
+                left, top, right, bottom = shape.rect
+                colors = (image.pixelColor(x, y)
+                          for y in range(round(top * 5) - 1, round(bottom * 5) + 1)
+                          for x in range(round(left * 5) - 1, round(right * 5) + 1))
+                self.assertTrue(any(c.red() > 150 and c.red() > 1.3 * c.green() for c in colors))
+
+    def test_drawn_ellipses_survive_repeated_ctrl_s_with_mixed_annotations(self):
+        self.open_source()
+        reader = self.window.reader
+        first = self.draw_ellipse((80, 100), (220, 180))
+        self.window.activateWindow()
+        self.app.processEvents()
+        with patch("glyph_desktop.window.QMessageBox.warning") as warning:
+            QTest.keyClick(self.window, Qt.Key.Key_S, Qt.KeyboardModifier.ControlModifier)
+            warning.assert_not_called()
+            self.assertEqual(reader.annotations.items, ())
+            self.assertFalse(reader.annotations.can_undo)
+            page = PdfReader(self.source, strict=True).pages[0]
+            self.assertEqual([(str(ref.get_object()["/NM"]), str(ref.get_object()["/Subtype"]))
+                              for ref in page["/Annots"]], [(first.id, "/Circle")])
+            saved = self.source.read_bytes()
+            QTest.keyClick(self.window, Qt.Key.Key_S, Qt.KeyboardModifier.ControlModifier)
+            self.assertEqual(self.source.read_bytes(), saved)
+
+            second = self.draw_ellipse((250, 140), (390, 220))
+            rectangle = self.draw_rectangle((80, 240), (210, 320))
+            note = reader.annotations.add_note(0, (425, 230), "Saved alongside ellipses")
+            QTest.keyClick(self.window, Qt.Key.Key_S, Qt.KeyboardModifier.ControlModifier)
+            warning.assert_not_called()
+
+        self.assertEqual(reader.annotations.items, ())
+        self.assertEqual(self.window.document.path, self.source.resolve())
+        page = PdfReader(self.source, strict=True).pages[0]
+        annotations = [ref.get_object() for ref in page["/Annots"]]
+        self.assertCountEqual(
+            [(str(item["/NM"]), str(item["/Subtype"])) for item in annotations],
+            [(first.id, "/Circle"), (second.id, "/Circle"),
+             (rectangle.id, "/Square"), (note.id, "/Text")])
+
+    def test_drawn_ellipse_is_written_by_save_as(self):
+        self.open_source()
+        source_bytes = self.source.read_bytes()
+        ellipse = self.draw_ellipse((80, 100), (220, 180))
+        destination = self.root / "ellipse-copy.pdf"
+        _, dialog_patch = self.file_dialog(destination)
+        with dialog_patch, patch("glyph_desktop.window.QMessageBox.warning") as warning:
+            self.window.save_as_action.trigger()
+        warning.assert_not_called()
+        self.assertEqual(self.source.read_bytes(), source_bytes)
+        self.assertEqual(self.window.reader.annotations.items, (ellipse,))
+        page = PdfReader(destination, strict=True).pages[0]
+        saved, = (ref.get_object() for ref in page["/Annots"])
+        self.assertEqual((str(saved["/NM"]), str(saved["/Subtype"])), (ellipse.id, "/Circle"))
+        self.assertTrue(self.window.open_document(destination))
+        self.assertEqual(self.window.reader.annotations.items, ())
+
     def test_drawn_rectangles_survive_repeated_ctrl_s_with_another_annotation(self):
         self.open_source()
         reader = self.window.reader
@@ -211,11 +322,12 @@ class SaveAsTests(unittest.TestCase):
     def test_save_failure_restores_session_and_history(self):
         self.open_source()
         rectangle = self.draw_rectangle((80, 120), (210, 200))
+        ellipse = self.draw_ellipse((240, 120), (380, 200))
         note = self.window.reader.annotations.add_note(0, (80, 100), "before")
         self.window.reader.annotations.update_note_text(note.id, "after")
         annotations = self.window.reader.annotations
         self.assertTrue(annotations.undo())
-        annotations.select(rectangle.id, self.window.document.generation)
+        annotations.select(ellipse.id, self.window.document.generation)
         before = self.source.read_bytes()
         def fail(prepared):
             prepared.discard()
@@ -228,7 +340,9 @@ class SaveAsTests(unittest.TestCase):
         self.assertIsNone(self.window.reader.pending_session_recovery)
         self.assertEqual(annotations.get(rectangle.id),
                          replace(rectangle, generation=self.window.document.generation))
-        self.assertEqual(annotations.selected_id, rectangle.id)
+        self.assertEqual(annotations.get(ellipse.id),
+                         replace(ellipse, generation=self.window.document.generation))
+        self.assertEqual(annotations.selected_id, ellipse.id)
         self.assertEqual(annotations.get(note.id).text, "before")
         self.assertTrue(annotations.redo())
         self.assertEqual(annotations.get(note.id).text, "after")

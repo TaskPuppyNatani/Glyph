@@ -64,6 +64,7 @@ class MainWindow(QMainWindow):
             annotations.addAction(action)
         annotations.addAction(self.reader.ink_action)
         annotations.addAction(self.reader.rectangle_action)
+        annotations.addAction(self.reader.ellipse_action)
         annotations.addAction(self.reader.note_action)
         annotations.addAction(self.reader.edit_note_action)
         self.stack.addWidget(self.reader)
@@ -507,8 +508,10 @@ class MainWindow(QMainWindow):
                 return True
         if (event.type() == QEvent.Type.KeyPress and self.isActiveWindow()
                 and QApplication.activePopupWidget() is None
-                and self.reader.page_view.rectangle_mode
-                and self.reader.page_view.handle_rectangle_escape(event)):
+                and ((self.reader.page_view.rectangle_mode
+                      and self.reader.page_view.handle_rectangle_escape(event))
+                     or (self.reader.page_view.ellipse_mode
+                         and self.reader.page_view.handle_ellipse_escape(event)))):
             return True
         if (event.type() == QEvent.Type.KeyPress and self.isActiveWindow()
                 and QApplication.activePopupWidget() is None

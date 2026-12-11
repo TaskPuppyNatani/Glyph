@@ -22,8 +22,9 @@ from .search import DocumentSearch
 from .find_bar import FindBar
 from .outline import OutlineDestination, OutlinePanel
 from .links import PdfLinks
-from .annotations import (Annotations, NOTE_MARKER_SIZE, RECTANGLE_COLOR,
-                          RECTANGLE_HIT_TOLERANCE, RECTANGLE_WIDTH)
+from .annotations import (Annotations, ELLIPSE_COLOR, ELLIPSE_HIT_TOLERANCE,
+                          NOTE_MARKER_SIZE, RECTANGLE_COLOR,
+                          RECTANGLE_HIT_TOLERANCE, RECTANGLE_WIDTH, ellipse_stroke_width)
 from .note_editor import NoteEditor
 from .pdf_writer import capture_source_snapshot, verify_source_snapshot
 
@@ -222,14 +223,16 @@ class ContinuousPageView(QAbstractScrollArea):
         self._ink_mode = False
         self._note_mode = False
         self._rectangle_mode = False
+        self._ellipse_mode = False
         self._ink_page = None
         self._ink_generation = None
         self._ink_points: list[tuple[float, float]] = []
-        self._rectangle_page = None
-        self._rectangle_generation = None
-        self._rectangle_start = None
-        self._rectangle_end = None
-        self._rectangle_press_position = None
+        self._shape_draft_kind = None
+        self._shape_page = None
+        self._shape_generation = None
+        self._shape_start = None
+        self._shape_end = None
+        self._shape_press_position = None
         self._escape_latch = False
         self._drag_timer = QTimer(self, singleShot=True)
         self._drag_timer.setInterval(16)
@@ -262,6 +265,7 @@ class ContinuousPageView(QAbstractScrollArea):
         self.set_ink_mode(False)
         self.set_note_mode(False)
         self.set_rectangle_mode(False)
+        self.set_ellipse_mode(False)
         self._escape_latch = False
         self._drag_timer.stop()
         self._drag_page = self._drag_start = self._drag_end = None
@@ -437,12 +441,12 @@ class ContinuousPageView(QAbstractScrollArea):
         if self._move_gesture is not None and self._move_gesture.active:
             self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
             return
-        if self._ink_mode or self._note_mode or self._rectangle_mode:
+        if self._ink_mode or self._note_mode or self._rectangle_mode or self._ellipse_mode:
             self.viewport().setCursor(Qt.CursorShape.CrossCursor)
             return
         hit = self.viewport_to_pdf(position)
         annotation = self._annotation_at(hit)
-        if annotation is not None and annotation.kind in ("note", "ink", "rectangle"):
+        if annotation is not None and annotation.kind in ("note", "ink", "rectangle", "ellipse"):
             self.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
             return
         link = self._link_at(position)
@@ -454,7 +458,8 @@ class ContinuousPageView(QAbstractScrollArea):
         if self._move_gesture is not None and self._move_gesture.active:
             shape = Qt.CursorShape.ClosedHandCursor
         else:
-            shape = (Qt.CursorShape.CrossCursor if self._ink_mode or self._note_mode or self._rectangle_mode
+            shape = (Qt.CursorShape.CrossCursor
+                     if self._ink_mode or self._note_mode or self._rectangle_mode or self._ellipse_mode
                      else Qt.CursorShape.ArrowCursor)
         self.viewport().setCursor(shape)
 
@@ -471,8 +476,16 @@ class ContinuousPageView(QAbstractScrollArea):
         return self._rectangle_mode
 
     @property
+    def ellipse_mode(self) -> bool:
+        return self._ellipse_mode
+
+    @property
     def rectangle_drawing(self) -> bool:
-        return self._rectangle_page is not None
+        return self._shape_page is not None and self._shape_draft_kind == "rectangle"
+
+    @property
+    def ellipse_drawing(self) -> bool:
+        return self._shape_page is not None and self._shape_draft_kind == "ellipse"
 
     @property
     def ink_drawing(self) -> bool:
@@ -492,28 +505,45 @@ class ContinuousPageView(QAbstractScrollArea):
         self._drag_page = self._drag_start = self._drag_end = None
         self.viewport().update()
 
-    def cancel_rectangle_drawing(self) -> None:
-        """Discard the current rectangle preview without changing tool mode."""
-        if not self.rectangle_drawing:
+    def _cancel_shape_drawing(self) -> None:
+        if self._shape_page is None:
             return
-        self._rectangle_page = self._rectangle_generation = None
-        self._rectangle_start = self._rectangle_end = None
-        self._rectangle_press_position = None
+        self._shape_draft_kind = None
+        self._shape_page = self._shape_generation = None
+        self._shape_start = self._shape_end = None
+        self._shape_press_position = None
         self.viewport().update()
 
-    def handle_rectangle_escape(self, event) -> bool:
-        """Consume Escape for a live rectangle draft before window-level handlers."""
+    def cancel_rectangle_drawing(self) -> None:
+        """Discard the current rectangle preview without changing tool mode."""
+        if self.rectangle_drawing:
+            self._cancel_shape_drawing()
+
+    def cancel_ellipse_drawing(self) -> None:
+        """Discard the current ellipse preview without changing tool mode."""
+        if self.ellipse_drawing:
+            self._cancel_shape_drawing()
+
+    def _handle_shape_escape(self, kind: str, event) -> bool:
         if (event.type() != QEvent.Type.KeyPress
                 or event.key() != Qt.Key.Key_Escape
                 or event.modifiers() != Qt.KeyboardModifier.NoModifier):
             return False
         if self._escape_latch:
             return True
-        if event.isAutoRepeat() or not self.rectangle_drawing:
+        if event.isAutoRepeat() or self._shape_page is None or self._shape_draft_kind != kind:
             return False
         self._escape_latch = True
-        self.cancel_rectangle_drawing()
+        self._cancel_shape_drawing()
         return True
+
+    def handle_rectangle_escape(self, event) -> bool:
+        """Consume Escape for a live rectangle draft before window-level handlers."""
+        return self._handle_shape_escape("rectangle", event)
+
+    def handle_ellipse_escape(self, event) -> bool:
+        """Consume Escape for a live ellipse draft before window-level handlers."""
+        return self._handle_shape_escape("ellipse", event)
 
     def _update_annotation_move(self, position) -> None:
         move = self._move_gesture
@@ -546,11 +576,13 @@ class ContinuousPageView(QAbstractScrollArea):
     def _annotation_at(self, hit):
         if not hit:
             return None
+        scale = max(0.001, self.zoom_scale)
         return self.reader.annotations.at(
             *hit, note_radius=self._note_radius(),
-            rectangle_tolerance=RECTANGLE_HIT_TOLERANCE / max(0.001, self.zoom_scale))
+            rectangle_tolerance=RECTANGLE_HIT_TOLERANCE / scale,
+            ellipse_tolerance=ELLIPSE_HIT_TOLERANCE / scale)
 
-    def _clamped_rectangle_point(self, page, point):
+    def _clamped_page_point(self, page, point):
         width, height = self.page_sizes[page]
         return QPointF(min(max(point.x(), 0.0), width),
                        min(max(point.y(), 0.0), height))
@@ -560,6 +592,7 @@ class ContinuousPageView(QAbstractScrollArea):
         if enabled:
             self.cancel_annotation_move()
             self.set_rectangle_mode(False)
+            self.set_ellipse_mode(False)
         if enabled and self._note_mode:
             self.set_note_mode(False)
         self._ink_mode = enabled
@@ -574,6 +607,7 @@ class ContinuousPageView(QAbstractScrollArea):
         if enabled:
             self.cancel_annotation_move()
             self.set_rectangle_mode(False)
+            self.set_ellipse_mode(False)
         if enabled and self._ink_mode:
             self.set_ink_mode(False)
         self._note_mode = enabled
@@ -589,6 +623,8 @@ class ContinuousPageView(QAbstractScrollArea):
                 self.set_ink_mode(False)
             if self._note_mode:
                 self.set_note_mode(False)
+            if self._ellipse_mode:
+                self.set_ellipse_mode(False)
             self.reader.selection.clear()
             self.reader.annotations.select(None, self.reader.document.generation)
             self.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -598,7 +634,27 @@ class ContinuousPageView(QAbstractScrollArea):
         self.reader.rectangle_action.setChecked(enabled)
         self._rest_cursor()
 
-    def _begin_rectangle_drawing(self, position) -> None:
+    def set_ellipse_mode(self, enabled: bool) -> None:
+        """Enter or leave Ellipse drawing mode, keeping tool actions exclusive."""
+        enabled = bool(enabled)
+        if enabled:
+            self.cancel_annotation_move()
+            if self._ink_mode:
+                self.set_ink_mode(False)
+            if self._note_mode:
+                self.set_note_mode(False)
+            if self._rectangle_mode:
+                self.set_rectangle_mode(False)
+            self.reader.selection.clear()
+            self.reader.annotations.select(None, self.reader.document.generation)
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
+        else:
+            self.cancel_ellipse_drawing()
+        self._ellipse_mode = enabled
+        self.reader.ellipse_action.setChecked(enabled)
+        self._rest_cursor()
+
+    def _begin_shape_drawing(self, kind: str, position) -> None:
         self._link_press = self._link_press_position = None
         self._annotation_press = None
         self._move_gesture = None
@@ -609,41 +665,46 @@ class ContinuousPageView(QAbstractScrollArea):
         hit = self.viewport_to_pdf(position)
         if not hit:
             return
-        self._rectangle_page = hit[0]
-        self._rectangle_generation = self.reader.document.generation
-        self._rectangle_start = self._clamped_rectangle_point(hit[0], hit[1])
-        self._rectangle_end = QPointF(self._rectangle_start)
-        self._rectangle_press_position = QPointF(position)
+        self._shape_draft_kind = kind
+        self._shape_page = hit[0]
+        self._shape_generation = self.reader.document.generation
+        self._shape_start = self._clamped_page_point(hit[0], hit[1])
+        self._shape_end = QPointF(self._shape_start)
+        self._shape_press_position = QPointF(position)
         self.viewport().update()
 
-    def _update_rectangle_drawing(self, position) -> None:
-        if not self.rectangle_drawing:
+    def _update_shape_drawing(self, position) -> None:
+        if self._shape_page is None:
             return
-        if self._rectangle_generation != self.reader.document.generation:
-            self.cancel_rectangle_drawing()
+        if self._shape_generation != self.reader.document.generation:
+            self._cancel_shape_drawing()
             return
-        hit = self.viewport_to_pdf(position, self._rectangle_page, clamp=True)
+        hit = self.viewport_to_pdf(position, self._shape_page, clamp=True)
         if hit:
-            self._rectangle_end = self._clamped_rectangle_point(self._rectangle_page, hit[1])
+            self._shape_end = self._clamped_page_point(self._shape_page, hit[1])
             self.viewport().update()
 
-    def _finish_rectangle_drawing(self, position) -> None:
-        if not self.rectangle_drawing:
+    def _finish_shape_drawing(self, position) -> None:
+        if self._shape_page is None:
             return
-        page = self._rectangle_page
-        generation = self._rectangle_generation
-        start = self._rectangle_start
-        press = self._rectangle_press_position
-        self._update_rectangle_drawing(position)
-        end = self._rectangle_end
+        kind = self._shape_draft_kind
+        page = self._shape_page
+        generation = self._shape_generation
+        start = self._shape_start
+        press = self._shape_press_position
+        self._update_shape_drawing(position)
+        end = self._shape_end
         distance = ((QPointF(position) - press).manhattanLength()
                     if press is not None else 0.0)
-        self.cancel_rectangle_drawing()
+        self._cancel_shape_drawing()
         if (generation == self.reader.document.generation
                 and distance >= QApplication.startDragDistance()
                 and start is not None and end is not None):
-            self.reader.annotations.add_rectangle(
-                page, (start.x(), start.y(), end.x(), end.y()))
+            rect = (start.x(), start.y(), end.x(), end.y())
+            if kind == "rectangle":
+                self.reader.annotations.add_rectangle(page, rect)
+            elif kind == "ellipse":
+                self.reader.annotations.add_ellipse(page, rect)
 
     def _begin_ink_stroke(self, position) -> None:
         self._link_press = self._link_press_position = None
@@ -702,14 +763,18 @@ class ContinuousPageView(QAbstractScrollArea):
                 return
             hit = self.viewport_to_pdf(event.position())
             if self._rectangle_mode:
-                self._begin_rectangle_drawing(event.position())
+                self._begin_shape_drawing("rectangle", event.position())
+                event.accept()
+                return
+            if self._ellipse_mode:
+                self._begin_shape_drawing("ellipse", event.position())
                 event.accept()
                 return
             annotation = (self._annotation_at(hit)
                           if hit and event.modifiers() in
                           (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.AltModifier) else None)
             movable_annotation = (annotation if annotation is not None
-                                  and annotation.kind in ("note", "ink", "rectangle")
+                                  and annotation.kind in ("note", "ink", "rectangle", "ellipse")
                                   and event.modifiers() == Qt.KeyboardModifier.NoModifier
                                   else None)
             self._link_press = (self._link_at(event.position()) if
@@ -741,8 +806,9 @@ class ContinuousPageView(QAbstractScrollArea):
             self._append_ink_point(event.position())
             event.accept()
             return
-        if self._rectangle_mode and event.buttons() & Qt.MouseButton.LeftButton:
-            self._update_rectangle_drawing(event.position())
+        if ((self._rectangle_mode or self._ellipse_mode)
+                and event.buttons() & Qt.MouseButton.LeftButton):
+            self._update_shape_drawing(event.position())
             event.accept()
             return
         if self._move_gesture is not None and event.buttons() & Qt.MouseButton.LeftButton:
@@ -779,8 +845,9 @@ class ContinuousPageView(QAbstractScrollArea):
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            if self.rectangle_drawing or self._rectangle_mode:
-                self._finish_rectangle_drawing(event.position())
+            if (self.rectangle_drawing or self._rectangle_mode
+                    or self.ellipse_drawing or self._ellipse_mode):
+                self._finish_shape_drawing(event.position())
                 self._rest_cursor()
                 event.accept()
                 return
@@ -857,12 +924,16 @@ class ContinuousPageView(QAbstractScrollArea):
             self.cancel_ink_stroke()
             event.accept()
             return
+        if self._shape_page is not None and undo_redo_key:
+            self._cancel_shape_drawing()
+            event.accept()
+            return
         if (event.key() == Qt.Key.Key_Escape
                 and event.modifiers() == Qt.KeyboardModifier.NoModifier):
             if self._escape_latch or event.isAutoRepeat():
                 event.accept()
                 return
-            if self.handle_rectangle_escape(event):
+            if self.handle_rectangle_escape(event) or self.handle_ellipse_escape(event):
                 event.accept()
                 return
             if self._move_gesture is not None:
@@ -890,6 +961,11 @@ class ContinuousPageView(QAbstractScrollArea):
                 self.set_rectangle_mode(False)
                 event.accept()
                 return
+            if self._ellipse_mode:
+                self._escape_latch = True
+                self.set_ellipse_mode(False)
+                event.accept()
+                return
         if event.modifiers() == Qt.KeyboardModifier.NoModifier and self.reader.annotations.selected_id:
             if event.key() == Qt.Key.Key_Delete:
                 self.reader.annotations.delete_selected()
@@ -913,7 +989,7 @@ class ContinuousPageView(QAbstractScrollArea):
     def focusOutEvent(self, event):
         self._escape_latch = False
         self.cancel_annotation_move()
-        self.cancel_rectangle_drawing()
+        self._cancel_shape_drawing()
         super().focusOutEvent(event)
 
     def selection_at(self, position):
@@ -970,11 +1046,11 @@ class ContinuousPageView(QAbstractScrollArea):
             selection_visible = selection.valid() and selection.page == page
             annotations = [item for item in self.reader.annotations.items
                            if item.page == page and item.generation == self.reader.document.generation]
-            rectangle_preview = (self._rectangle_page == page
-                                 and self._rectangle_generation == self.reader.document.generation
-                                 and self._rectangle_start is not None
-                                 and self._rectangle_end is not None)
-            if search_results or selection_visible or annotations or rectangle_preview:
+            shape_preview = (self._shape_page == page
+                             and self._shape_generation == self.reader.document.generation
+                             and self._shape_start is not None
+                             and self._shape_end is not None)
+            if search_results or selection_visible or annotations or shape_preview:
                 width, height = self.page_sizes[page]
                 transform = QTransform().translate(rect.left(), rect.top()).scale(rect.width() / width, rect.height() / height)
                 for item in annotations:
@@ -1037,6 +1113,21 @@ class ContinuousPageView(QAbstractScrollArea):
                             painter.drawRect(rectangle.adjusted(-2, -2, 2, 2))
                         painter.restore()
                         continue
+                    if item.kind == "ellipse":
+                        left, top, right, bottom = item.rect
+                        ellipse = transform.mapRect(
+                            QRectF(left + dx, top + dy, right - left, bottom - top))
+                        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                        painter.setBrush(Qt.BrushStyle.NoBrush)
+                        stroke = ellipse_stroke_width(right - left, bottom - top)
+                        painter.setPen(QPen(QColor(*ELLIPSE_COLOR), stroke * transform.m11()))
+                        painter.drawEllipse(ellipse)
+                        if item.id == self.reader.annotations.selected_id:
+                            painter.setPen(QPen(QColor(70, 105, 160, 220), 1.5,
+                                                Qt.PenStyle.DashLine))
+                            painter.drawRect(ellipse.adjusted(-2, -2, 2, 2))
+                        painter.restore()
+                        continue
                     for region in item.regions:
                         polygon = transform.map(QPolygonF([QPointF(x, y) for x, y in region]))
                         bounds = polygon.boundingRect()
@@ -1053,19 +1144,27 @@ class ContinuousPageView(QAbstractScrollArea):
                             painter.setPen(QPen(QColor(70, 105, 160, 200), 1, Qt.PenStyle.DashLine))
                             painter.drawPolygon(polygon)
                     painter.restore()
-                if rectangle_preview:
-                    x1, y1 = self._rectangle_start.x(), self._rectangle_start.y()
-                    x2, y2 = self._rectangle_end.x(), self._rectangle_end.y()
+                if shape_preview:
+                    x1, y1 = self._shape_start.x(), self._shape_start.y()
+                    x2, y2 = self._shape_end.x(), self._shape_end.y()
                     preview = transform.mapRect(QRectF(min(x1, x2), min(y1, y2),
                                                        abs(x2 - x1), abs(y2 - y1)))
-                    color = QColor(*RECTANGLE_COLOR)
+                    is_ellipse = self._shape_draft_kind == "ellipse"
+                    color = QColor(*(ELLIPSE_COLOR if is_ellipse else RECTANGLE_COLOR))
                     color.setAlpha(190)
+                    stroke_width = (ellipse_stroke_width(abs(x2 - x1), abs(y2 - y1))
+                                    if is_ellipse else RECTANGLE_WIDTH)
                     painter.save()
                     painter.setClipRect(rect, Qt.ClipOperation.IntersectClip)
+                    if is_ellipse:
+                        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
                     painter.setBrush(Qt.BrushStyle.NoBrush)
-                    painter.setPen(QPen(color, RECTANGLE_WIDTH * transform.m11(),
+                    painter.setPen(QPen(color, stroke_width * transform.m11(),
                                         Qt.PenStyle.DashLine))
-                    painter.drawRect(preview)
+                    if is_ellipse:
+                        painter.drawEllipse(preview)
+                    else:
+                        painter.drawRect(preview)
                     painter.restore()
                 if search_results:
                     painter.save()
@@ -1274,6 +1373,9 @@ class Reader(QWidget):
         self.rectangle_action = QAction("&Rectangle", self, checkable=True)
         self.rectangle_action.triggered.connect(
             lambda checked: self.page_view.set_rectangle_mode(checked))
+        self.ellipse_action = QAction("&Ellipse", self, checkable=True)
+        self.ellipse_action.triggered.connect(
+            lambda checked: self.page_view.set_ellipse_mode(checked))
         self.edit_note_action = QAction("Edit &Note", self)
         self.edit_note_action.setEnabled(False)
         self.edit_note_action.triggered.connect(self.edit_selected_note)
@@ -1328,7 +1430,7 @@ class Reader(QWidget):
             shape = (Qt.CursorShape.ClosedHandCursor if self.page_view.annotation_moving
                      else Qt.CursorShape.CrossCursor if
                      (self.page_view.ink_mode or self.page_view.note_mode
-                      or self.page_view.rectangle_mode)
+                      or self.page_view.rectangle_mode or self.page_view.ellipse_mode)
                      else Qt.CursorShape.ArrowCursor)
             self.page_view.viewport().setCursor(shape)
         if (watched is self.page_view.viewport() and event.type() == QEvent.Type.Wheel
@@ -1503,6 +1605,9 @@ class Reader(QWidget):
         if self.page_view.rectangle_drawing:
             self.page_view.cancel_rectangle_drawing()
             return False
+        if self.page_view.ellipse_drawing:
+            self.page_view.cancel_ellipse_drawing()
+            return False
         if self.page_view.annotation_moving:
             self.page_view.cancel_annotation_move()
             return False
@@ -1515,6 +1620,9 @@ class Reader(QWidget):
             return False
         if self.page_view.rectangle_drawing:
             self.page_view.cancel_rectangle_drawing()
+            return False
+        if self.page_view.ellipse_drawing:
+            self.page_view.cancel_ellipse_drawing()
             return False
         if self.page_view.annotation_moving:
             self.page_view.cancel_annotation_move()
@@ -1595,6 +1703,7 @@ class Reader(QWidget):
         self.ink_action.setEnabled(active)
         self.note_action.setEnabled(active)
         self.rectangle_action.setEnabled(active)
+        self.ellipse_action.setEnabled(active)
         if not active:
             self._reset_document_state()
         elif self._view_generation != self.document.generation:

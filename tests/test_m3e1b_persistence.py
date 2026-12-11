@@ -21,7 +21,8 @@ from pypdf.annotations import Link, Text
 from pypdf.generic import (ArrayObject, DictionaryObject, FloatObject, NameObject,
                            NumberObject, RectangleObject, TextStringObject)
 
-from glyph_desktop.annotations import (Ink, Markup, Note, Rectangle,
+from glyph_desktop.annotations import (Ellipse, ELLIPSE_COLOR, ELLIPSE_WIDTH,
+                                       Ink, Markup, Note, Rectangle,
                                        RECTANGLE_COLOR, RECTANGLE_WIDTH)
 from glyph_desktop.pdf_annotations import convert_annotation
 from glyph_desktop.pdf_geometry import GeometryError, PageGeometry
@@ -102,6 +103,16 @@ def _rectangle(geometry, page=0, item_id="rectangle-id",
     xs, ys = [point[0] for point in corners], [point[1] for point in corners]
     return Rectangle(item_id, "rectangle", page, 7,
                      (min(xs), min(ys), max(xs), max(ys)))
+
+
+def _ellipse(geometry, page=0, item_id="ellipse-id",
+             pdf_rect=(120, 450, 180, 500)):
+    left, bottom, right, top = pdf_rect
+    corners = tuple(geometry.pdf_to_qt(point) for point in
+                    ((left, bottom), (left, top), (right, bottom), (right, top)))
+    xs, ys = [point[0] for point in corners], [point[1] for point in corners]
+    return Ellipse(item_id, "ellipse", page, 7,
+                   (min(xs), min(ys), max(xs), max(ys)))
 
 
 def _rect(annotation):
@@ -424,6 +435,150 @@ class PersistenceFoundationTests(unittest.TestCase):
                         square[NameObject("/IC")] = ArrayObject([FloatObject(1)] * 3)
                     else:
                         square["/AP"]["/N"].get_object()[NameObject("/Matrix")] = ArrayObject(
+                            [FloatObject(1), FloatObject(0), FloatObject(0),
+                             FloatObject(1), FloatObject(0), FloatObject(0)])
+                    return original_write(writer, output)
+
+                with patch.object(PdfWriter, "write", altered):
+                    result = write_annotated_pdf(source, destination, (item,))
+                self.assertFalse(result.success)
+                self.assertFalse(destination.exists())
+
+    def test_ellipse_roundtrips_as_styled_native_circle_on_crop_and_rotations(self):
+        for rotation in (0, 90, 180, 270):
+            with self.subTest(rotation=rotation):
+                source = _geometry_pdf(self.root / f"circle-source-{rotation}.pdf", rotation)
+                reader = PdfReader(source, strict=True)
+                geometry = PageGeometry.from_page(reader.pages[0], _qt_page_sizes(source)[0])
+                item = _ellipse(geometry, item_id=f"circle-{rotation}")
+                converted = convert_annotation(item, geometry)
+
+                self.assertEqual(str(converted["/Subtype"]), "/Circle")
+                self.assertEqual(_rect(converted), (120, 450, 180, 500))
+                self.assertEqual(str(converted["/NM"]), item.id)
+                self.assertEqual(int(converted["/F"]), 4)
+                self.assertEqual(tuple(float(value) for value in converted["/C"]),
+                                 tuple(channel / 255 for channel in ELLIPSE_COLOR))
+                self.assertEqual(float(converted["/BS"]["/W"]), ELLIPSE_WIDTH)
+                self.assertNotIn("/IC", converted)
+                appearance = converted["/AP"]["/N"]
+                self.assertEqual(tuple(float(value) for value in appearance["/BBox"]),
+                                 (0, 0, 60, 50))
+                appearance_data = appearance.get_data()
+                self.assertIn(b" RG\n", appearance_data)
+                self.assertIn(b" w\n", appearance_data)
+                self.assertIn(b" c\n", appearance_data)
+                self.assertIn(b"h S\n", appearance_data)
+                self.assertNotIn(b" f", appearance_data)
+                self.assertNotIn(b"e-", appearance_data.lower())
+
+                destination = self.root / f"circle-output-{rotation}.pdf"
+                result = write_annotated_pdf(source, destination, (item,))
+                self.assertTrue(result.success, result.error)
+                output = PdfReader(destination, strict=True)
+                saved = [reference.get_object() for reference in output.pages[0]["/Annots"]
+                         if str(reference.get_object().get("/NM", "")) == item.id]
+                self.assertEqual(len(saved), 1)
+                self.assertEqual(str(saved[0]["/Subtype"]), "/Circle")
+                self.assertEqual(_rect(saved[0]), (120, 450, 180, 500))
+                self.assertEqual(int(saved[0]["/F"]), 4)
+
+    def test_ellipse_converter_rejects_invalid_or_out_of_page_geometry(self):
+        source = _geometry_pdf(self.root / "circle-invalid-source.pdf")
+        geometry = PageGeometry.from_page(PdfReader(source).pages[0], _qt_page_sizes(source)[0])
+        for invalid in ((10, 10, 10, 20), (10, 10, 20, 10),
+                        (10, 10, math.inf, 20), (10, 10, math.nan, 20),
+                        (-1, 10, 20, 30), (10, 10, geometry.qt_width + 1, 30),
+                        (True, 10, 20, 30), (10, None, 20, 30),
+                        (100.0, 100.0, 100.0000001, 105.0)):
+            with self.subTest(rect=invalid):
+                item = Ellipse("invalid-circle", "ellipse", 0, 7, invalid)
+                with self.assertRaises(GeometryError):
+                    convert_annotation(item, geometry)
+
+    def test_fractional_ellipse_remains_valid_in_a_later_staged_save(self):
+        source = self.root / "fractional-circle-source.pdf"
+        writer = PdfWriter()
+        page = writer.add_blank_page(width=600, height=800)
+        page.mediabox = RectangleObject([10, 20, 610, 820])
+        page.cropbox = RectangleObject([50, 100, 550, 700])
+        page.rotation = 90
+        writer.write(source)
+        geometry = PageGeometry.from_page(PdfReader(source).pages[0],
+                                          _qt_page_sizes(source)[0])
+        item = _ellipse(geometry, item_id="fractional-circle",
+                        pdf_rect=(120.1234567, 450.9876543, 180.7654321, 500.2345678))
+        first = self.root / "fractional-circle-first.pdf"
+        result = write_annotated_pdf(source, first, (item,))
+        self.assertTrue(result.success, result.error)
+
+        with stage_annotated_pdf(first, (), validate_inherited=True) as staged:
+            retained_stream = staged._stream
+            stream_position = retained_stream.tell()
+            staged_reader = PdfReader(BytesIO(staged.read_bytes()), strict=True)
+            saved = [reference.get_object() for reference in
+                     staged_reader.pages[0]["/Annots"]
+                     if str(reference.get_object().get("/NM", "")) == item.id]
+            self.assertIs(staged._stream, retained_stream)
+            self.assertFalse(retained_stream.closed)
+            self.assertEqual(retained_stream.tell(), stream_position)
+            self.assertEqual(len(saved), 1)
+            self.assertEqual(str(saved[0]["/Subtype"]), "/Circle")
+
+    def test_circle_appearance_is_visible_unfilled_and_elliptical_after_qtpdf_reopen(self):
+        for rotation in (0, 90, 180, 270):
+            with self.subTest(rotation=rotation):
+                source = _geometry_pdf(self.root / f"circle-render-source-{rotation}.pdf", rotation)
+                geometry = PageGeometry.from_page(PdfReader(source).pages[0],
+                                                  _qt_page_sizes(source)[0])
+                item = _ellipse(geometry, item_id=f"render-circle-{rotation}")
+                destination = self.root / f"circle-render-output-{rotation}.pdf"
+                result = write_annotated_pdf(source, destination, (item,))
+                self.assertTrue(result.success, result.error)
+
+                points = tuple(geometry.pdf_to_qt(point) for point in
+                               ((120, 450), (120, 500), (180, 450), (180, 500)))
+                xs, ys = [point[0] for point in points], [point[1] for point in points]
+                left, top, right, bottom = min(xs), min(ys), max(xs), max(ys)
+                bounds = _render_difference_bounds(source, destination)
+                self.assertIsNotNone(bounds)
+                x0, y0, x1, y1 = bounds
+                self.assertLessEqual(abs(x0 - left), 3)
+                self.assertLessEqual(abs(y0 - top), 3)
+                self.assertLessEqual(abs(x1 - right), 3)
+                self.assertLessEqual(abs(y1 - bottom), 3)
+                center = (round((left + right) / 2), round((top + bottom) / 2))
+                corner = (round(left + 1), round(top + 1))
+                left_border = (round(left + 1), round((top + bottom) / 2))
+                top_border = (round((left + right) / 2), round(top + 1))
+                self.assertEqual(
+                    _render_difference_at(source, destination,
+                                          (center, corner, left_border, top_border)),
+                    (False, False, True, True))
+
+    def test_circle_output_validation_rejects_style_and_appearance_changes(self):
+        source = _geometry_pdf(self.root / "circle-validation-source.pdf")
+        geometry = PageGeometry.from_page(PdfReader(source).pages[0], _qt_page_sizes(source)[0])
+        item = _ellipse(geometry)
+        original_write = PdfWriter.write
+        for mutation in ("color", "width", "flags", "appearance", "interior", "matrix"):
+            with self.subTest(mutation=mutation):
+                destination = self.root / f"circle-validation-{mutation}.pdf"
+
+                def altered(writer, output):
+                    circle = writer.pages[0]["/Annots"][-1].get_object()
+                    if mutation == "color":
+                        circle[NameObject("/C")] = ArrayObject([FloatObject(0)] * 3)
+                    elif mutation == "width":
+                        circle["/BS"][NameObject("/W")] = FloatObject(4)
+                    elif mutation == "flags":
+                        circle[NameObject("/F")] = NumberObject(0)
+                    elif mutation == "appearance":
+                        circle["/AP"]["/N"].get_object().set_data(b"q 0 0 m S Q\n")
+                    elif mutation == "interior":
+                        circle[NameObject("/IC")] = ArrayObject([FloatObject(1)] * 3)
+                    else:
+                        circle["/AP"]["/N"].get_object()[NameObject("/Matrix")] = ArrayObject(
                             [FloatObject(1), FloatObject(0), FloatObject(0),
                              FloatObject(1), FloatObject(0), FloatObject(0)])
                     return original_write(writer, output)
